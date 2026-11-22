@@ -1,0 +1,34 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# Submission archive and old report drafts stay local.
+*.zip
+/report/
+
+# Override the repository-wide data/ rule for the required fixed subset.
+!part2/data/
+part2/data/*
+!part2/data/ruler_4k_subset.json
+
+# LaTeX build products; keep sources, figures and final PDFs.
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.xdv
+
+# Credentials and model weights
+.env
+.env.*
+!.env.example
+*.safetensors
+*.bin

@@ -1,0 +1,306 @@
+% Overleaf: select XeLaTeX as the compiler.
+\documentclass[UTF8,a4paper,11pt,fontset=none]{ctexart}
+\setCJKmainfont{Noto Serif CJK TC}
+\setCJKsansfont{Noto Sans CJK TC}
+\setCJKmonofont{Noto Sans Mono CJK TC}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,tabularx,amsmath}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parskip}{0.5em}
+\newcommand{\pending}{\textit{待完成：實驗執行或論文閱讀後補入。}}
+\title{Lab 3: KV Cache Compression}
+\author{楊承恩\\Student ID: 314551147}
+\date{}
+\begin{document}
+\maketitle
+\noindent GPU: NVIDIA Tesla T4 (14.6 GiB available device memory).\\
+Environment: Python 3.11.18, PyTorch 2.6.0+cu124, Transformers 5.2.0.
+
+\section*{Part 1: KV Cache Basics}
+\subsection*{Question 1.1 (3 points)}
+使用 Llama-3.2-1B-Instruct，以 batch size 1、FP16 和 greedy decoding，對不同長度的 prompt 固定生成 64 個新 token。每個長度分別測量開啟與關閉 KV cache 的一次生成耗時；測量前先暖機，計時前後同步 GPU。時間涵蓋整次 \texttt{generate()}，包含 prefill 和 decode，不包含模型下載與載入。
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\linewidth]{figures/generation_time.png}
+  \caption{不同 prompt 長度下，使用與不使用 KV cache 的生成時間。}
+\end{figure}
+\begin{center}
+\begin{tabular}{rrrr}
+\toprule
+Prompt (tokens) & Cache (s) & No cache (s) & Speedup\\
+\midrule
+256 & 1.43 & 3.16 & 2.2$\times$\\
+1024 & 1.61 & 18.01 & 11.2$\times$\\
+2048 & 2.15 & 52.09 & 24.2$\times$\\
+4096 & 4.68 & 184.92 & 39.5$\times$\\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{enumerate}
+\item \textbf{兩條曲線的形狀與差距。}
+使用 cache 的曲線上升較緩；不使用 cache 的曲線隨 prompt 長度增加而變得更陡。不使用 cache 時，每次生成都要重新處理目前整段序列，重複計算歷史 token 的表示及 K、V；prompt 越長，這些重複工作的成本越高。使用 cache 後能重用歷史 K、V，因此本次量測的加速倍數由 2.2 倍增至 39.5 倍。使用 cache 的時間仍會增加，因為 prefill 和讀取較長歷史 K、V 的 attention 仍需運算。圖中線段連接四個實測點，不代表已量測所有中間長度。
+\item \textbf{Cache 的成本。}
+需要額外 GPU 記憶體儲存各層的歷史 K、V；在其他條件固定時，其大小隨保留的 token 數量線性增加。生成時也必須讀取這些資料，因此仍有記憶體頻寬成本。
+\item \textbf{為什麼不保存歷史 Query。}
+在每一層生成下一個位置時，使用該位置的 Query 與可見位置的 Keys 計算注意力權重，再加權對應的 Values：
+\[
+\operatorname{Attention}(q_t,K_{\leq t},V_{\leq t})
+=\operatorname{softmax}\!\left(\frac{q_tK_{\leq t}^{\mathsf T}}{\sqrt{d_h}}\right)V_{\leq t}.
+\]
+歷史 Query 先前已用於計算其所屬位置的輸出；由於 causal attention 不讓未來 token 改變過去位置的表示，後續生成不需重新使用歷史 Query。因此快取歷史 K、V 即可。
+\end{enumerate}
+
+\subsection*{Question 1.3a (2 points)}
+以模型 config 的 Query heads ($H_q$)、KV heads ($H_{kv}$) 及單層 cached keys 的形狀判斷 attention 架構。下表形狀依序為 $(b,H_{kv},L,d_h)$；Values 的形狀與 Keys 相同，資料型別均為 FP16。
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{lrrlX}
+\toprule
+Model & $H_q$ & $H_{kv}$ & Variant & Cached keys shape and reason\\
+\midrule
+Llama-3.2-3B & 24 & 8 & GQA & $(1,8,1024,128)$；每 3 個 Query heads 共用一組 K、V。\\
+Gemma-2B & 8 & 1 & MQA & $(1,1,1024,256)$；全部 8 個 Query heads 共用一組 K、V。\\
+SmolLM2-1.7B & 32 & 32 & MHA & $(1,32,1024,64)$；Query heads 與 KV heads 數量相同。\\
+Llama-3.2-1B & 32 & 8 & GQA & $(1,8,1024,64)$；每 4 個 Query heads 共用一組 K、V。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection*{Question 1.3b (3 points)}
+使用各模型實際的 $H_{kv}$，固定 $b=1$、$L=1024$、$p=2$ bytes，計算所有層的 K、V 張量總大小：
+\[
+\text{KV bytes}=2NbLH_{kv}d_hp,\qquad
+\text{MiB}=\frac{\text{bytes}}{2^{20}}.
+\]
+\begin{align*}
+\text{Llama-3B}:\;&\frac{2\times28\times1\times1024\times8\times128\times2}{2^{20}}&=112\ \text{MiB},\\
+\text{Gemma-2B}:\;&\frac{2\times18\times1\times1024\times1\times256\times2}{2^{20}}&=18\ \text{MiB},\\
+\text{SmolLM2}:\;&\frac{2\times24\times1\times1024\times32\times64\times2}{2^{20}}&=192\ \text{MiB},\\
+\text{Llama-1B}:\;&\frac{2\times16\times1\times1024\times8\times64\times2}{2^{20}}&=32\ \text{MiB}.
+\end{align*}
+\begin{center}
+\begin{tabular}{lrrc}
+\toprule Model & Computed (MiB) & Measured (MiB) & Match?\\
+\midrule
+Llama-3.2-3B & 112 & 112.0 & Yes\\
+Gemma-2B & 18 & 18.0 & Yes\\
+SmolLM2-1.7B & 192 & 192.0 & Yes\\
+Llama-3.2-1B & 32 & 32.0 & Yes\\
+\bottomrule
+\end{tabular}
+\end{center}
+四個模型的計算與實測均一致。實測僅統計 cache 中 K、V 張量的 bytes，不包含模型權重、CUDA context 或運算暫存空間，因此不應直接與 nvidia-smi 的整體占用量比較。
+
+\subsection*{Question 1.3c (2 points)}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/kv_cache_size.png}
+\caption{四個模型在 FP16、batch size 1 下，KV cache 隨序列長度增加的實測大小。}
+\end{figure}
+\begin{enumerate}
+\item \textbf{斜率的意義。}
+各模型的 $N$、$b$、$H_{kv}$、$d_h$ 和 $p$ 固定，因此 cache 大小與序列長度 $L$ 成正比。斜率表示每多保存一個 token，所有層合計需要增加多少 K、V 儲存空間，即 $2NbH_{kv}d_hp$ bytes/token。Llama-3B、Gemma-2B、SmolLM2 和 Llama-1B 分別為 112、18、192 和 32 KiB/token。因此 SmolLM2 的曲線最陡，Gemma 的最平緩；序列長度由 1024 增加到 8192 時，各模型的 cache 均變為 8 倍。
+\item \textbf{SmolLM2 與 Llama-1B 的六倍差異。}
+模型參數量相近不代表 cache 大小相近。SmolLM2 使用 MHA，有 24 層、32 個 KV heads；Llama-1B 使用 GQA，有 16 層、8 個 KV heads。兩者 $d_h=64$，且 batch size、序列長度及資料型別相同，因此
+\[
+\frac{\text{KV bytes}_{\mathrm{SmolLM2}}}{\text{KV bytes}_{\mathrm{Llama\text{-}1B}}}
+=\frac{24\times32\times64}{16\times8\times64}
+=\frac{24}{16}\times\frac{32}{8}=6.
+\]
+實測 1024 tokens 時為 $192/32=6$，與公式一致。
+\end{enumerate}
+
+\section*{Part 2: KV Cache Compression with kvpress}
+\subsection*{Question 2.2 (3 points)}
+在預設紀錄（答案位於中間，共 1483 個 context tokens）上，正確答案為完整的 \texttt{5831-TV}。壓縮比例表示移除比例。
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{lrrXc}
+\toprule
+Press & Removed & Kept & Answer & Correct\\
+\midrule
+Full cache & 0\% & 100\% & \texttt{5831-TV} & Yes\\
+Knorm & 50\% & 50\% & \texttt{5831-TV} & Yes\\
+SnapKV & 50\% & 50\% & \texttt{5832} & No\\
+StreamingLLM & 50\% & 50\% & \texttt{5831-TV} & Yes\\
+Knorm & 80\% & 20\% & \texttt{5831-TV} & Yes\\
+SnapKV & 80\% & 20\% & I don't have that information. & No\\
+StreamingLLM & 80\% & 20\% & I don't have any information about Kestrel Island or its station identifier. & No\\
+\bottomrule
+\end{tabularx}
+\end{center}
+SnapKV 在兩種比例下皆失敗。它根據最後 64 個 context tokens 的 attention 評分，並保留這個視窗；此時問題尚未送入，因此這些 attention 不一定重視中間的識別碼。這是符合選取規則的可能原因，單憑回答無法確定哪些答案 token 被移除。
+
+StreamingLLM 保留最前 4 個及最近的 tokens；移除 80\% 時，中間資訊較容易落在被捨棄的範圍，而保留 50\% 時，本例仍能答對。Knorm 保留 Key L2 norm 較小的位置，在兩種比例下都成功；這只說明本例仍保有足以回答的資訊，不代表小 norm 在所有任務都保證重要。
+
+\paragraph{2.3 實作驗證與 running example。}
+四種 press 已完成，連同 2.4 的公式測試，共 \texttt{35 passed}。執行 \texttt{try\_my\_presses.py}：KeyDiff 在 0.5、0.8 皆回答 \texttt{5831-TV}；KeepFirstLast(4,252) 只有答案位於結尾時成功，開頭與中間均失敗（文章開頭的事實不一定落在最前 4 個 tokens）。MySnapKV 的答案分別為 \texttt{5832} 與拒答，與既有 SnapKV 在本例的結果一致。MyPyramidKV 分別回答 \texttt{5831} 與 \texttt{KI-1}，皆未得到完整正解。
+
+PyramidKV(0.5) 的第 0 層保留 1385 個 tokens，第 27 層保留 97 個，中間逐層遞減；總計 $20748=28\times741$ 個跨層 token 位置。其 KV cache 與每層均保留 741 個 tokens 的 SnapKV(0.5) 相同，皆為 81.0469 MiB。重新分配各層預算未使本例回答正確。
+
+\subsection*{2.4 Measure the cache size (5 points)}
+量測位置為 context prefill 與壓縮之後、處理問題之前。batch size 為 1，資料為 FP16。對 Llama-3.2-3B，$N=28$、$H_{kv}=8$、$d_h=128$，因此
+\[
+\operatorname{formula\_bytes}(L)=2\times28\times L\times8\times128\times2,
+\qquad \text{MiB}=\text{bytes}/2^{20}.
+\]
+\begin{center}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Press & $L$ & $L_{kept}$ & Formula & Measured & Kept & Saving\\
+ & & & (MiB) & (MiB) & fraction & fraction\\
+\midrule
+Full cache & 1483 & 1483 & 162.2031 & 162.2031 & 1.0000 & 0.0000\\
+KeyDiff(0.5) & 1483 & 741 & 81.0469 & 81.0469 & 0.4997 & 0.5003\\
+KeepFirstLast(4,252) & 1483 & 256 & 28.0000 & 28.0000 & 0.1726 & 0.8274\\
+\bottomrule
+\end{tabular}
+\end{center}
+每列公式值與量測值一致。KeyDiff 將保留數取整數為 741，故節省比例略高於 50\%。量測只計算 K、V tensors 的儲存大小，不包含模型權重與其他 GPU 暫存。
+
+\subsection*{Question 2.5 (7 points)}
+使用固定 RULER 4K 子集（64 筆），模型為 Llama-3.2-3B-Instruct、FP16，seed 為 42。以下為 string-match 分數（\%），average 為四個任務的算術平均。Full cache 與 Knorm 為老師隨作業提供的同子集參考結果，兩個 My presses 為本次實測；壓縮方法皆移除 50\%。
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+Task & Full cache (TA) & Knorm (TA) & MyKeyDiff & MySnapKV\\
+\midrule
+fwe & 93.75 & 87.50 & 85.42 & 87.50\\
+niah\_single\_2 & 100.00 & 68.75 & 100.00 & 50.00\\
+qa\_1 & 87.50 & 50.00 & 75.00 & 87.50\\
+vt & 87.50 & 85.00 & 85.00 & 23.75\\
+\midrule
+average & 92.19 & 72.81 & 86.36 & 62.19\\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{itemize}
+\item \textbf{fwe：}相較 full cache，KeyDiff 下降 8.33 個百分點，SnapKV 與 Knorm 皆下降 6.25。可能是統計頻繁詞彙所需的分散線索在刪除位置後不完整；KeyDiff 的方向差異不是詞頻的直接指標。
+\item \textbf{niah\_single\_2：}KeyDiff 維持 100；Knorm 下降 31.25，SnapKV 下降 50，損失最大。可能是單一目標資訊未被 context 結尾視窗注意，因而在 SnapKV 選取中失去優勢。
+\item \textbf{qa\_1：}SnapKV 與 full cache 同為 87.50，KeyDiff 下降 12.50；Knorm 下降 37.50，損失最大。小 Key norm 不一定對應回答問題需要的證據，可能捨棄相關資訊。
+\item \textbf{vt：}KeyDiff 與 Knorm 均只下降 2.50；SnapKV 下降 63.75，損失最大。追蹤變數需要多段關係鏈，context 結尾的 attention 可能未覆蓋所有必要連結。
+\end{itemize}
+以上原因是根據選取規則與任務性質的推測，並未逐一驗證被移除的位置。此固定子集上 KeyDiff 平均分數較高，但 SnapKV 在 fwe 與 qa\_1 較好，不能推論單一方法適用所有任務。
+
+\subsection*{Question 2.6 (8 points)}
+以下同時列出老師的 full-cache、Knorm 基準與本次四組結果；分數單位與平均方式同 2.5。KD、SKV 分別代表 MyKeyDiff、MySnapKV，aware 表示壓縮前已加入問題。
+\begin{center}
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Task & Full-KV & Knorm & KD & KD aware & SKV & SKV aware\\
+\midrule
+fwe & 93.75 & 87.50 & 85.42 & 81.25 & 87.50 & 87.50\\
+niah\_single\_2 & 100.00 & 68.75 & 100.00 & 100.00 & 50.00 & 100.00\\
+qa\_1 & 87.50 & 50.00 & 75.00 & 81.25 & 87.50 & 87.50\\
+vt & 87.50 & 85.00 & 85.00 & 85.00 & 23.75 & 65.00\\
+\midrule
+average & 92.19 & 72.81 & 86.36 & 86.88 & 62.19 & 85.00\\
+\bottomrule
+\end{tabular}
+\end{center}
+\paragraph{哪個方法受益較大？}
+SnapKV 的平均分數由 62.19 提升到 85.00，增加約 22.81 個百分點；KeyDiff 僅由 86.36 提升到 86.88，約 0.52 個百分點。SnapKV 在 niah\_single\_2 增加 50，在 vt 增加 41.25，其他兩項不變。KeyDiff 的 fwe 下降 4.17、qa\_1 上升 6.25，其餘不變。
+
+本作業的 query-aware 模式將問題接在 context 後一起 prefill，再執行壓縮。SnapKV 使用最後 64 個 tokens 的 Query 對所有 Keys 的 attention 評分，因此當視窗含有問題時，選取有機會更貼近問題所需的證據。KeyDiff 則比較各單位 Key 與平均方向的 cosine similarity，保留差異較大的位置；它沒有直接利用問題 Query 的 attention。加入問題仍會影響參與評分的 Keys 與平均方向，但在這次實驗中改善幅度較小。
+
+\paragraph{壓縮時還不知道使用者會問什麼：以會議紀錄為例。}
+假設系統在一場會議結束後，先讀取整份會議紀錄並壓縮 KV cache，之後再讓使用者提問。壓縮當下，系統還不知道使用者會問「誰負責開發？」還是「專案什麼時候截止？」，這就是問題事先未知的情境。
+
+若等第一位使用者問「誰負責開發？」後，才根據這一題建立 query-aware cache，壓縮方法可能優先保留負責人的資訊，卻刪掉截止日期相關的 K、V。之後另一位使用者問「專案什麼時候截止？」時，沿用這份 cache 就可能無法正確回答。原始會議紀錄仍然存在，但壓縮後的 cache 可能已經沒有保留需要的資訊。
+
+要回答新的問題，可以重新讀取完整紀錄，再根據新問題建立 cache；代價是每次都要重新進行 prefill。因此，query-aware 壓縮適合在問題已知時挑選相關資訊，但針對某一題建立的壓縮 cache，不一定適合重複回答其他不同問題。
+
+\clearpage
+\begingroup
+\setlength{\parskip}{0.25em}
+\ctexset{subsection={beforeskip=0.5ex,afterskip=0.3ex},subsubsection={beforeskip=0.5ex,afterskip=0.3ex}}
+\section*{Part 3: Survey of RocketKV (35 points)}
+\noindent\textbf{Paper:} \emph{RocketKV: Accelerating Long-Context LLM Inference via Two-Stage KV Cache Compression}. Payman Behnam, Yaosheng Fu, Ritchie Zhao, Po-An Tsai, Zhiding Yu, Alexey Tumanov. ICML 2025.\\
+\textbf{Link:} \url{https://arxiv.org/pdf/2502.14051v3}\\
+\textbf{Type:} Token eviction + dynamic sparse attention。下文圖表與章節皆指此 v3 版本 [1]；本節為閱讀分析，未重現論文實驗。
+
+\subsection*{3.2 Summary}
+\subsubsection*{3.2.1 Why this paper}
+我從老師的預設推薦找到這篇論文。Part 2 讓我理解 SnapKV 如何刪除 KV tokens，也觀察到保留哪些資訊會影響答案；因此我想知道，能否先保留較大的候選集合，再於生成時挑選當下需要的內容。RocketKV 正好把這兩種選取方式結合，適合延續本次實作來閱讀。
+
+\subsubsection*{3.2.2 Where the saving comes from}
+對照 $\text{KV bytes}=2NbLH_{kv}d_hp$，第一階段在 prompt prefill 後永久刪除位置，減少儲存長度 $L$；第二階段在每個 decode step 只讀取部分候選 KV，主要節省讀取流量，並不再次永久縮小全部儲存。它不改模型層數 $N$、原始 KV 的 $d_h$ 或元素精度 $p$；HSA 的維度選取只用於近似評分。
+
+令 $S$ 為序列長度、$t$ 為包含選取成本的等效 token 讀取預算，$c=S/t$。分配係數 $r=\min(0.2+0.06\log_2 c,0.8)$ 決定兩階段倍率 $c^r$、$c^{1-r}$（\S3.6，效果見 Fig.9）。依 Table 1（忽略頁大小取整），
+\[
+\frac{\text{storage}}{\text{Full-KV storage}}=c^{-r}+2c^{-(1+r)/2},
+\qquad
+\frac{\text{traffic}}{\text{Full-KV traffic}}=c^{-1}.
+\]
+第二項來自頁面 Key 的 min/max 摘要，不能漏算。以正文 \S3.6 的 $c=64$ 範例代入 Table 1：$r=0.56$，第一階段約 $10.3\times$、第二階段約 $6.2\times$。[Own] 依 Table 1 自行推算 storage 約為原本的 $17.5\%$、traffic 約為 $1.56\%$；所以不能把 $64\times$ 解讀為實際 cache 容量縮小同樣倍數。這裡的數字是公式推算，不是 GPU 實測。標準 prefill attention 仍需執行，重點是之後的 decode。
+
+\subsubsection*{3.2.3 Method}
+第一階段沿用 SnapKV：將 prompt 結尾視窗對前文的 attention 聚合、pooling，再保留高分位置及視窗；GQA 按共用 KV 的群組選取，避免重複儲存（\S3.3、Fig.3）。它是較寬鬆的候選篩選，而非一次壓到最終讀取預算。
+
+第二階段 HSA 將候選 Keys 分頁，儲存逐維 min/max。對當前 Query，先找絕對值較大的維度，再依 Query 正負號讀取各頁 max 或 min，近似該頁可能得到的最高分，最後挑選高分頁並使用原始 K、V 做 sparse attention。依 Fig.4、Algorithm 1，其核心可概括為
+\[
+I=\operatorname{TopK}_{k_1}\!\left(\sum_{h\in g}|q_h|\right),\quad
+J=\operatorname{TopK}_{k_2}\bigl(\widehat{s}(q_I,K_{\min},K_{\max})\bigr),\quad
+ y=\operatorname{Attention}(q,K_J,V_J).
+\]
+$g$ 是 GQA 群組，$\widehat{s}$ 表示頁摘要的近似分數；每一步可選不同的 $J$，但無法找回第一階段已永久刪掉的位置。
+
+\subsubsection*{3.2.4 Assumptions}
+方法假設重要資訊只占少數位置，且可由結尾視窗與稀疏 Query 維度預測。無須重新訓練、校正資料或修改模型權重；需改推論時的 cache 管理與 attention 路徑。第一階段的 SnapKV 不另外接收問題，而是使用 prompt 結尾；若 prompt 已含問題，視窗便可看見它，反之即無法利用未知問題。[Own] 因此不能將方法概括為保證適用問題未知的情境；第二階段雖依當前 decode Query 動態選取，也找不回第一階段刪除的資訊（\S3.3--3.5）。\S4.3 用 gpt-fast 的 Python 實作展示加速，不以另寫專用 CUDA kernel 為必要條件；仍需 sparse gathering/attention 支援，並非替換一個 score 函式即可。
+
+\newpage
+\subsubsection*{3.2.5 Experiments and fairness}
+\textbf{設定。}作者測試 Llama3.1-8B-Instruct、Mistral-7B-Instruct-v0.2（GQA）及 LongChat-7B-v1.5（MHA），涵蓋 LongBench、NIAH、RULER，並以 SCBench 測多輪。RULER 的 context 範圍依模型為 16K--96K 或 8K--32K（Fig.5）；NIAH 的 Llama 最長約 109K tokens（Fig.5、10，\S4.2 說明）；SCBench 為多輪長 context（Fig.6）。基準有 Full-KV、Exact-TopK、DuoAttention、SnapKV、Quest、SparQ。
+
+\textbf{主要結果。}以下直接摘取 Table 2 的 Llama3.1-8B-Instruct 結果，budget 為 256；Full-KV 不受此預算限制：
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Method & LongBench average & NIAH accuracy (\%)\\
+\midrule
+Full-KV & 52.2 & 100.0\\
+SnapKV & 42.6 & 98.3\\
+Quest & 17.8 & 10.7\\
+SparQ & 25.7 & 10.3\\
+RocketKV & 51.1 & 100.0\\
+\bottomrule
+\end{tabular}
+\end{center}
+我認為這支持兩階段在低讀取預算下保留任務表現，但 LongBench 仍低於 Full-KV，不能稱為所有任務完全無損。Fig.7 另以 FP16、batch size 1 的 Llama 模型測效率：A100 最高 $3.7\times$、H100 最高 $3.3\times$ decode 階段端到端加速，decode 峰值記憶體最高減少 $32.6\%$（設定見 \S4.3）。峰值包含權重與暫存，並非純 KV bytes；這些是圖中不同設定的上限，不代表同一設定同時達成，也不是包含完整 prefill 的請求延遲。
+
+\textbf{公平性判斷 [Own]。}在同模型、同資料與同等效流量預算下比較，且把近似 top-k 的額外讀取計入 budget，是合理的帶寬比較（\S3.6、4.1）。不過\emph{相同流量不代表相同記憶體容量}：Table 1 顯示 RocketKV 比同 $c$ 的 SnapKV 多存候選與摘要，Quest、SparQ 又保留完整 cache。因此若部署受 GPU 容量限制，仍需另外固定實際 bytes 才能判斷。
+
+作者統一不在 prefill 中套用 sparse attention，以隔離 decode 效果；但因此也未評估 DuoAttention 原本可用的 prefill 優勢（Appendix A.3）。同節還指出 SnapKV 基準在 GQA 以 Query head 分開保留；RocketKV 則按群組共用，且兩者 pooling 設定不同。因此整體優勢也含 GQA 儲存與參數選擇的貢獻，不能全歸因 HSA。
+
+設定方面，SnapKV 基準與 RocketKV 第一階段均依任務 prompt 結尾的視窗選取（Appendix A.3）；若 prompt 含問題，兩者都能利用問題，而非只讓 RocketKV 看問題。[Own] 論文未提供本作業式「有／無問題」的完整對照；因此不能把任務 prompt 的結果當作未知問題下的保證。Exact-TopK 假設選取免費，是理想參考，不是可直接部署的等成本方案（Appendix A.3）。
+
+\subsubsection*{3.2.6 Comparison with methods from the course}
+\textbf{C1 [Authors]：與 SnapKV 比較。}SnapKV 用結尾視窗的聚合 attention 永久挑出一組 KV；RocketKV 先以此建立較大的候選集合，再依每一步 Query 動態選取。Table 2、Fig.5 顯示在低流量預算的長 context 任務上，後者平均表現較好，因為不必一開始就把候選壓得很小。[Own] 此優勢並非每個子任務都成立；也不表示同容量比較仍有相同勝幅。
+
+\textbf{C2 [Own]：何時不一定較好。}若首要目標是\emph{最小常駐容量}，同 $c$ 時 SnapKV 的 storage 為 $1/c$，比 RocketKV 的 Table 1 公式低；若 context 短，HSA 的摘要更新與選取成本也可能不划算，需實測。相較本作業 KeyDiff 只依 Key 方向差異評分，RocketKV 會利用視窗 attention 與當前 Query，較能隨生成需求調整；但論文未直接比較 KeyDiff，因此我不據此宣稱其分數必定更高。
+
+\newpage
+\subsubsection*{3.2.7 Strengths and weaknesses}
+\textbf{S1 [Authors]：準確度與解碼速度的貢獻。}作者將低 budget 下優於先進方法的準確度與 decode 加速列為優點（\S1、4.2--4.3）：Fig.5 對多種模型、任務與方法比較準確度；Fig.7 以不同 context、budget 及兩款 GPU 評估實際速度與記憶體，涵蓋多種效率設定。\textbf{[Own]} 我認為這比只報準確度或理論運算量完整，但對「勝過先進方法的速度」仍需限制證據範圍：Fig.5 是對其他方法的準確度比較，Fig.7 的速度與記憶體數字是\emph{相對 Full-KV}，不能據此宣稱已逐一實測勝過所有稀疏基準的速度。
+
+\textbf{S2 [Own]：方法分工清楚。}它把「預測可永久捨棄的位置」與「這一步要讀的位置」分開，減輕一次永久刪除的壓力；預測仍可能出錯，不代表被刪除位置真的永遠無用。這讓我理解 Part 2 中 SnapKV 的評分即使正確實作，仍可能因預算或問題不同而答錯；增加每步動態選取提供另一種折衷，而不是只改 score 公式。
+
+\textbf{W1 [Authors]：多輪問題改變後，永久刪除會失效。}\S3.5、Fig.6、Table 4 討論後續問題可能需要先前刪掉的資訊。在 Llama 的 SCBench、budget 1024 下，平均分數為 Full-KV 49.9、RocketKV 26.6、RocketKV-MT 44.3（Table 4）。MT 保留完整歷史並逐輪重新篩選，改善多輪準確度，但 Table 1 顯示其 storage 不再節省，另有摘要負擔。這與「預先壓縮會議紀錄，再回答不同問題」的限制相呼應。
+
+\textbf{W2 [Own]：部署證據仍不足。}官方 repository 的公開用法是研究評測腳本與 gpt-fast，README 未列 vLLM／SGLang 的直接整合流程 [2]。我查閱時亦未找到足以核實其原生支援的官方文件，因此只能說\emph{尚未確認即用支援}，不能斷言所有版本都不支援。相較已有服務框架整合的方法，它仍需驗證 paged cache、連續批次、跨請求共享與調度的成本；單請求的 Fig.7 不能證明多人服務吞吐也同幅改善。
+
+\textbf{W3 [Own]：壓縮倍率易被誤讀。}Table 1 的 $c$ 定義是等效流量倍率，Fig.7 才是實際延遲與總記憶體；三者不能互相替代。若只用最大倍率來決定能否把模型放進 GPU，會忽略剩餘候選 cache、頁摘要及完整 prefill 的峰值需求。對我目前的 T4 環境，也不能直接套用 A100／H100 的加速數字。
+
+\subsubsection*{3.2.8 Your rating}
+\textbf{4.3/5 [Own]。}我給這個分數，是因為論文清楚區分永久刪除與動態讀取，並用長 context 準確度、硬體效率和多輪反例支持其設計，而非只展示單一成功案例。扣分主要在於相同流量未必等容量、多輪修正需犧牲容量節省，以及生產服務框架與高並發的證據不足。對我而言，最有收穫的是：評估 KV 壓縮時，要分別問「存了多少」、「讀了多少」和「最後答得如何」，不能只看壓縮比例。
+\endgroup
+
+\clearpage
+\subsection*{References}
+\begin{enumerate}
+\item Payman Behnam, Yaosheng Fu, Ritchie Zhao, Po-An Tsai, Zhiding Yu, and Alexey Tumanov. \emph{RocketKV: Accelerating Long-Context LLM Inference via Two-Stage KV Cache Compression}. ICML 2025, PMLR 267, pp.~3358--3392. 本文依 arXiv:2502.14051v3 的圖表編號。\url{https://arxiv.org/pdf/2502.14051v3}. 正式出版頁：\url{https://proceedings.mlr.press/v267/behnam25a.html}.
+\item NVlabs. \emph{RocketKV official implementation}, README（查閱日期：2026-11-23）。\url{https://github.com/NVlabs/RocketKV}.
+\end{enumerate}
+\end{document}
