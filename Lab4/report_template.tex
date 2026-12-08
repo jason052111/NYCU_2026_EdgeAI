@@ -1,0 +1,151 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{Lab 4: Speculative Decoding}
+\rhead{Student ID: 314551147}
+\cfoot{\thepage}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\newcommand{\answer}[1]{\vspace{1mm}\fcolorbox{gray!45}{gray!8}{\parbox{0.96\linewidth}{#1}}\vspace{2mm}}
+\newcommand{\question}[2]{\subsection*{#1}\textbf{Report prompt:} #2\\}
+\title{Lab 4: Speculative Decoding\\\large Report}
+\author{Student ID: 314551147}
+\date{}
+\begin{document}
+\maketitle
+\textbf{GPU:} NVIDIA Tesla T4\\
+\textbf{Submission:} One PDF report. Each written answer is under 150 words; tables and the plot do not count.
+
+\section*{Part 1: Roofline and the Cost of Decoding}
+\question{Q1.1}{Report the official and measured FP16 throughput and memory bandwidth, including the fractions of peak. From \texttt{watch\_gpu()}, report the SM clock compared with its maximum and the clock limit.}
+\answer{The Tesla T4 datasheet lists 65 TFLOP/s dense FP16 throughput and 320 GB/s bandwidth. Measurements reached 23.0 TFLOP/s (35.4\% of peak) and 249 GB/s (77.8\% of peak), giving a measured ridge point of 92 FLOP/byte. During \texttt{watch\_gpu()}, matrix multiplication reached 22.7 TFLOP/s; the median SM clock was 630 MHz versus 1590 MHz maximum (39.6\%). Power was 70 W at the 70 W limit, and \texttt{nvidia-smi} reported SW power cap as the clock limit.}
+
+\question{Q1.3}{Report the batch size at the roofline ridge point, include the plot, and explain why batching raises arithmetic intensity.}
+\answer{At batch size 1, the target decoding step has intensity 1.0 FLOP/byte, far below the measured ridge point of 92 FLOP/byte. Batch size 112 gives 92.3 FLOP/byte, placing it near the ridge. Batching reuses model-weight reads across more sequences, increasing FLOPs per weight byte.}
+\textbf{Chosen batch size:} 112; measured intensity: 92.3 FLOP/byte.\\
+\begin{center}\includegraphics[width=0.70\linewidth]{roofline_part1.png}\end{center}
+
+\section*{Part 2: Speculative Decoding}
+\question{Q2.1}{Why can the exact speculative decoder differ slightly from ordinary greedy decoding, and what tolerance does the test allow?}
+\answer{The algorithm preserves the target's greedy choices, but the target scores several positions in one FP16 forward pass while ordinary decoding scores them sequentially. Different floating-point operation order can flip a near-tie. The test allows an output token whose logit is within 1.0 of the top logit; this run matched plain decoding on all three datasets.}
+
+\question{Q2.2}{Report average acceptance length and measured/predicted speedup for each dataset. Which dataset has the highest and lowest acceptance length, why, and how does measurement compare with prediction?}
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+Dataset & $\tau$ & Predicted speedup & Measured speedup\\
+\midrule
+Chat & 2.69 & 1.64x & 0.76x\\
+Code & 3.95 & 2.41x & 1.07x\\
+Math & 4.04 & 2.46x & 1.10x\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{For $\gamma=4$, the ideal costs were $c=0.16$ and $v_4=1.00$. Math had the highest $\tau$ (4.04), while chat had the lowest (2.69). The math prompts follow more structured solution patterns, while open-ended chat is less predictable. All measured speedups were below prediction; chat was slower than plain decoding.}
+
+\section*{Part 3: Removing Overhead}
+\question{Q3.1}{Report wall time, GPU busy time and ratio, launches per generated token, measured $c$, parameter/layer ratios, which ratio is closer, and what matters more for a fast draft model.}
+\answer{The code-prompt profile took 2801 ms; GPU kernels occupied 1303 ms (47\%). It recorded 126,996 launches, about 1984 launches per generated token ($n=64$). Measured $c=0.67$; the parameter ratio was 0.16 and the layer ratio was $24/36=0.67$. Layer count was the closer latency predictor, consistent with CPU launch overhead and repeated per-layer work. For this draft, reducing layer count matters more than reducing parameter count alone.}
+
+\question{Q3.2}{Report the no-compile measurement and which model saves a larger fraction of its step time with CUDA Graphs, with a reason.}
+\answer{Normal execution measured target 53.5 ms, draft 33.9 ms and five-token verification 55.7 ms ($c=0.63$, $v_4=1.04$). With CUDA Graphs these were 31.3 ms, 8.4 ms and 34.5 ms ($c=0.27$, $v_4=1.10$). The draft saved a larger fraction: about 75\% versus 42\% for the target, because CPU launch overhead was a larger share of its shorter step.}
+
+\question{Q3.3}{Report compile time and the step times in all four modes. Identify the fastest mode for each model and what each tool removes.}
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Mode & Draft step & Target step\\
+\midrule
+Normal, no compile & 33.9 ms & 53.5 ms\\
+CUDA Graph, no compile & 8.4 ms & 31.3 ms\\
+Normal, compiled & 9.6 ms & 29.0 ms\\
+CUDA Graph, compiled & 6.1 ms & 27.6 ms\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{Compilation took 246 s. Compiled plus CUDA Graphs was fastest for both models: draft 6.1 ms and target 27.6 ms. CUDA Graphs reduce CPU kernel-launch overhead; \texttt{torch.compile} fuses operations and reduces small-kernel work and intermediate memory traffic.}
+
+\question{Q3.4}{Report plain and speculative throughput for $\gamma=2,4$ on each dataset. Compare measured and predicted speedup at $\gamma=4$, and explain the graph-based baseline.}
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+Dataset & Plain tok/s & $\gamma=2$ tok/s & Speedup & $\gamma=4$ tok/s & Speedup\\
+\midrule
+Chat & 35.2 & 50.3 & 1.43x & 46.8 & 1.33x\\
+Code & 32.7 & 56.8 & 1.73x & 66.7 & 2.04x\\
+Math & 32.7 & 59.4 & 1.82x & 68.6 & 2.10x\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{With CUDA Graphs, $c=0.22$ and $v_4=1.08$. For code, $\tau=3.95$ predicts $3.95/(4c+v_4)=2.02$x, close to the measured 2.04x; Part 2 predicted 2.41x versus 1.07x measured. The graph-based plain decoder is the fair baseline because both methods then use the same execution method.}
+
+\section*{Part 4: Where to Spend the Free Tokens}
+\question{Q4.1}{Report tokens-to-ridge $T$ and batch size $B$ at each context length. Describe the trend and why extra sequences stop being free while extra tokens remain cheap.}
+\begin{center}
+\begin{tabular}{rcc}
+\toprule
+Context length $C$ & Tokens to ridge $T$ & Batch size $B$\\
+\midrule
+320 & 93 & 112\\
+1024 & 93 & 212\\
+2048 & 94 & never\\
+4096 & 95 & never\\
+16384 & 102 & never\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{With one sequence, increasing $T$ shares each model-weight read across more tokens, so the ridge is reached at about 93--102 tokens as context grows from 320 to 16,384. Increasing $B$ also reuses weights, but each sequence adds KV-cache reads. At contexts of 2048 and above, those reads keep every tested batch size below the ridge.}
+
+\question{Q4.2}{Report $\tau$ and speed for chain and tree speculation. Does the tree always run faster, and which dataset gains the most in $\tau$?}
+\begin{center}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Dataset & Method & $\tau$ & Throughput (tok/s) & Speedup\\
+\midrule
+Chat & Plain & -- & 35.1 & 1.00x\\
+Chat & Chain, $\gamma=4$ & 2.68 & 46.8 & 1.34x\\
+Chat & Tree, $k=2,D=4$ & 3.27 & 51.6 & 1.47x\\
+Chat & Tree, $k=3,D=4$ & 3.53 & 54.9 & 1.56x\\
+Code & Plain & -- & 31.9 & 1.00x\\
+Code & Chain, $\gamma=4$ & 3.95 & 66.4 & 2.08x\\
+Code & Tree, $k=2,D=4$ & 4.43 & 69.2 & 2.17x\\
+Code & Tree, $k=3,D=4$ & 4.69 & 72.2 & 2.26x\\
+Math & Plain & -- & 32.0 & 1.00x\\
+Math & Chain, $\gamma=4$ & 4.03 & 68.5 & 2.14x\\
+Math & Tree, $k=2,D=4$ & 4.41 & 68.6 & 2.14x\\
+Math & Tree, $k=3,D=4$ & 4.65 & 70.5 & 2.20x\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{The tree raised $\tau$ over chain speculation on all datasets. It did not always increase speed: for math, the $k=2$ tree had the same 2.14x speedup as the chain despite higher $\tau$, because its verification pass processes more tokens. Chat gained the most in $\tau$: $3.53-2.68=0.85$ tokens per round for $k=3$.}
+
+\question{Q4.3}{Report plain/speculative throughput, speedup and $\tau$ for $B=1,4,16$. Explain how speedup changes with batch size and compare measured $\tau$ with the all-rows-minimum value.}
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+Dataset / batch & Plain tok/s & Spec. tok/s & Speedup & $\tau$ & Min. $\tau$\\
+\midrule
+Chat, $B=1$ & 35.4 & 37.1 & 1.05x & 2.21 & 2.21\\
+Code, $B=1$ & 35.0 & 61.2 & 1.75x & 3.82 & 3.82\\
+Math, $B=1$ & 35.0 & 67.6 & 1.93x & 4.16 & 4.16\\
+Chat, $B=4$ & 129.6 & 125.3 & 0.97x & 2.53 & 1.36\\
+Code, $B=4$ & 126.7 & 203.1 & 1.60x & 3.97 & 2.53\\
+Math, $B=4$ & 128.7 & 216.0 & 1.68x & 4.02 & 2.48\\
+Chat, $B=16$ & 409.6 & 340.5 & 0.83x & 2.50 & 1.08\\
+Code, $B=16$ & 400.7 & 505.1 & 1.26x & 4.20 & 1.68\\
+Math, $B=16$ & 415.1 & 558.3 & 1.34x & 4.11 & 1.26\\
+\bottomrule
+\end{tabular}
+\end{center}
+\answer{Speculative speedup shrank as $B$ grew: for code it fell from 1.75x to 1.60x to 1.26x, and math from 1.93x to 1.68x to 1.34x. Larger batches move the target pass closer to the roofline ridge, so draft tokens cost more; chat becomes slower than plain decoding at $B=4,16$. For code at $B=16$, measured $\tau=4.20$ exceeds the all-rows-minimum value 1.68.}
+\end{document}
